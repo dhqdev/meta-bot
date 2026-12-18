@@ -69,7 +69,7 @@ deploy/mt5-remoto.yml        MT5 em Docker numa máquina Linux Intel/AMD
 | Chave | Quem usa | Conteúdo |
 |---|---|---|
 | `runtime_config` | runtime.py | configuração da tela (validada por RuntimeConfig) |
-| `risk_state` | Rita | dia atual, patrimônio inicial do dia, day_blocked/day_stop, pico, trava, adaptive_mult |
+| `risk_state` | Rita | dia atual, patrimônio inicial do dia, day_blocked/day_stop, pico, trava, adaptive_mult; `days` guarda o dia do outro modo (simulado ↔ corretora) |
 | `team.avoid_hours` | daily → Gustavo | `{ativo ou "*": {"hours_utc": [...], "until": ISO UTC}}` |
 | `manager.weights` | Gustavo | confiança em estratégia/hora/notícia/real |
 | `manager.horizon_weights` | Gustavo | peso de scalp/day/swing (0,75–1,25) |

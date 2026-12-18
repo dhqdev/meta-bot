@@ -183,10 +183,13 @@ class LiveBroker:
             return OrderResult(False, message=exc.message)
         return OrderResult(bool(res.get("ok")), ticket=trade.ticket, message=str(res.get("comment") or ""), raw=res)
 
-    async def open_tickets(self) -> set[str]:
+    async def open_positions(self) -> list[dict]:
+        """Posições abertas pela equipe (número mágico do Meta-Bot) na conta ativa."""
         cfg = get_config()
-        positions = await self._client().positions(cfg.magic_number)
-        return {str(p.get("ticket")) for p in positions}
+        return list(await self._client().positions(cfg.magic_number))
+
+    async def open_tickets(self) -> set[str]:
+        return {str(p.get("ticket")) for p in await self.open_positions()}
 
     async def closed_info(self, ticket: str) -> dict | None:
         """Preço de saída, lucro, comissão e swap de uma posição já fechada."""

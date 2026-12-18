@@ -28,15 +28,18 @@ Os modelos são **fixos no código** (`backend/app/services/llm.py`, `AGENT_MODE
 
 1. Gustavo monta o plano a cada `decision_interval_minutes` (`manager.build_candidates` → `deterministic_plan` ou `ai_plan`). Candidatos bloqueados: evento (Hugo), hora fraca (`min_hour_quality`), hora evitada pela daily (`team.avoid_hours`, por ativo ou `"*"`). Setup D1 não é bloqueado por hora. Na carteira diária (`market_set="carteira_diaria"`, o padrão) o plano é sempre por regra e vigia todos os setups livres; quem limita a exposição é a Rita (uma posição por ativo, `max_open_positions`).
 2. Estela vê o sinal num setup do plano → `office.submit_signal` (pipeline com lock).
-3. `manager.review_signal` (plano, direção, evento, notícias fortes) → `risk.evaluate` (meta do dia, trava, posições, exposição, spread, lote) → `cashier` executa.
+3. `manager.review_signal` (plano, direção, evento, notícias fortes) → `risk.evaluate` (meta do dia, trava, posições, exposição, spread, lote) → `cashier` executa. Ordem stop (Setup 9.1) fica armada em `cashier._pending`; quando toca o gatilho, `office.fire_stop_order` confere de novo `risk.entry_blocked` (trava, dia, posições, exposição) na mesma fila dos sinais. A trava geral cancela as ordens armadas.
 4. Cada passo vira **mensagem da equipe** (`agent.tell(to, text, kind)`): pedido → resposta, visível na aba Conversa e como envelope voando no escritório.
 5. Posição aberta: o Caio cuida do básico a cada 5 s (`cashier._manage`: stop/alvo no simulado, zero a zero, trailing, tempo, fim de semana, B3). De hora em hora (`position_review_minutes`) o Gustavo roda `manager.review_positions()`: monta o `PositionContext` e as regras de `app/agents/review.py` decidem fechar (`exit_reason="revisao"`), apertar o stop (nunca afrouxa; `cashier.adjust` recusa) ou mudar o alvo. Tudo passa pelo Caio com trava por posição (`cashier.trade_lock`). 12 candles depois de um fechamento pela revisão, `check_review_outcomes()` confere o contrafactual e ajusta `manager.review_patience` (−0,3 a +0,3).
 6. Na saída, Aurora audita, a skill ganha XP e o Gustavo ajusta a confiança em cada colega.
+7. Conta da corretora: a cada 30 s `cashier.reconcile_live` procura posições com o número mágico da equipe sem registro no banco (ordem executada mas a resposta se perdeu) e, na segunda conferência seguida e sem ordem a caminho (`cashier._opening`), passa a acompanhá-las (`context.adopted`).
+
+Saída por tempo (`cashier._time_is_up`): conta **candles fechados** desde o da entrada, como o backtest, e não horas de relógio (fim de semana e feriado não contam).
 
 ## Regras que não se quebram
 
 - **Risco nunca aumenta sozinho.** Ajustes automáticos (daily, adaptativo) só reduzem ou recuperam devagar até o normal. Pesos de horizonte ficam entre 0,75 e 1,25 e andam no máximo 30% por dia.
-- **Meta do dia ou limite de perda batido = equipe parada até amanhã** (`risk._stop_day` → cancela pendentes, fecha posições se `close_on_daily_limit`, `manager.end_day`).
+- **Meta do dia ou limite de perda batido = equipe parada até amanhã** (`risk._stop_day` → cancela pendentes, fecha posições se `close_on_daily_limit`, `manager.end_day`). Cada modo guarda o seu dia (`risk_state.days`, `risk._switch_day`): ir ao simulado e voltar não libera a conta da corretora. A Rita lê o `risk_state` só depois de consultar a corretora (nada de gravar cópia velha por cima do risco adaptativo ou da trava liberada).
 - **A IA nunca envia ordem.** Ela só escolhe entre candidatos já filtrados; toda resposta é validada com Pydantic (`complete_json` + `schema_model`) e passa pelas regras de risco e caixa.
 - **Backtest honesto:** entrada na abertura do próximo candle, custos (spread, slippage, comissão), stop antes do alvo no mesmo candle, aprovação fora da amostra.
 - **Segredos nunca no repositório** (o repo é público). Senhas e chaves vão na stack do Portainer ou criptografadas no banco.

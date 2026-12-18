@@ -29,6 +29,9 @@ services:
       MB_MT5_BRIDGE_TOKEN: ${MT5_BRIDGE_TOKEN:?defina MT5_BRIDGE_TOKEN no .env}
       MB_OPENROUTER_API_KEY: ${MB_OPENROUTER_API_KEY:-}
       MB_PUBLIC_URL: ${MB_PUBLIC_URL:-}
+      # Aqui só o nginx fica na frente (sem Traefik): o IP do cliente é o último do X-Forwarded-For.
+      # Com o padrão (2), quem chamasse podia inventar o IP e fugir do limite de tentativas de login.
+      MB_TRUSTED_PROXIES: "1"
       MB_TIMEZONE: America/Sao_Paulo
       TZ: America/Sao_Paulo
     volumes:

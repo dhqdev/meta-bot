@@ -80,24 +80,20 @@ class RiskAgent(Agent):
 
     async def guard(self) -> None:
         cfg = get_config()
-        st = self.state_kv()
         try:
             acc = await self.office.broker.account()
         except Exception:
             return
+        # o estado é lido só depois da consulta à corretora: enquanto ela respondia, uma operação pode ter fechado
+        # (risco adaptativo) ou o dono pode ter liberado a trava; gravar uma cópia velha desfaria essas mudanças
+        st = self.state_kv()
         equity = float(acc.get("equity") or 0)
         currency = acc.get("currency") or ""
         mode = cfg.mode
-        today = self._today_start()
-        key = f"{mode}:{today.date().isoformat()}"
+        today_iso = self._today_start().date().isoformat()
+        key = f"{mode}:{today_iso}"
         if st.get("day_key") != key:
-            st["day_key"] = key
-            st["day_start_equity"] = equity
-            if st.get("day_blocked"):
-                self.log("Novo dia: metas zeradas, a equipe pode operar de novo", kind="risk")
-            st["day_blocked"] = False
-            st["day_stop"] = None
-            st["day_stop_pnl"] = None
+            self._switch_day(st, key, today_iso, equity)
         peak_key = f"peak_{mode}"
         st[peak_key] = max(float(st.get(peak_key) or 0), equity)
         day_start = float(st.get("day_start_equity") or equity) or equity
@@ -107,13 +103,16 @@ class RiskAgent(Agent):
         loss_money = self._to_money(cfg.daily_loss_limit, cfg.daily_loss_unit, day_start)
         target_money = self._to_money(cfg.daily_profit_target, cfg.daily_profit_unit, day_start)
         if not st.get("day_blocked"):
-            if loss_money > 0 and day_pnl <= -loss_money:
-                await self._stop_day(st, "loss", day_pnl, currency)
-            elif target_money > 0 and day_pnl >= target_money:
-                await self._stop_day(st, "target", day_pnl, currency)
+            stop_kind = "loss" if loss_money > 0 and day_pnl <= -loss_money else "target" if target_money > 0 and day_pnl >= target_money else None
+            if stop_kind:
+                await self._stop_day(st, stop_kind, day_pnl, currency)
+                # fechar as posições mexeu no risco adaptativo (on_trade_closed): segue com o estado gravado agora
+                st = self.state_kv()
         if not st.get("kill_switch") and dd_pct >= cfg.max_drawdown_pct:
             st["kill_switch"] = True
             st["kill_reason"] = f"queda de {dd_pct:.1f}% desde o pico"
+            # ordem stop armada não dispara com a trava ligada
+            self.office.agent("cashier").cancel_pending("trava geral acionada")
             self.set_state("alert", "desk", "TRAVA GERAL: queda máxima atingida", "🚨")
             self.tell("all", "🚨 Trava geral acionada: queda máxima atingida! Ninguém entra até o dono liberar.", kind="alerta")
             self.log(f"Trava geral: queda de {dd_pct:.2f}% desde o pico (limite {cfg.max_drawdown_pct}%). Nenhuma entrada até você liberar em Configurações.".replace(".", ","), kind="risk", level="error")
@@ -154,6 +153,31 @@ class RiskAgent(Agent):
                 self.idle("Vigiando o risco")
         if self.due("dd_xp", 86400) and not st.get("kill_switch") and dd_pct < cfg.max_drawdown_pct / 2:
             self.skills.gain("controle_drawdown", 5, "dia dentro dos limites")
+
+    DAY_FIELDS = ("day_start_equity", "day_blocked", "day_stop", "day_stop_pnl")
+
+    def _switch_day(self, st: dict, key: str, today_iso: str, equity: float) -> None:
+        """Virou o dia ou trocou o modo (simulado ↔ corretora).
+
+        Cada modo guarda o seu dia: voltar ao modo que já bateu a meta ou o limite hoje continua com a equipe
+        parada (antes, ir ao simulado e voltar zerava o limite de perda do dia da conta real)."""
+        old = str(st.get("day_key") or "")
+        days = {k: v for k, v in (st.get("days") or {}).items() if k.endswith(today_iso)}
+        if old.endswith(today_iso):
+            days[old] = {f: st.get(f) for f in self.DAY_FIELDS}
+        saved = days.pop(key, None)
+        st["day_key"] = key
+        st["days"] = days
+        if saved:
+            st.update({f: saved.get(f) for f in self.DAY_FIELDS})
+            st["day_start_equity"] = st.get("day_start_equity") or equity
+            return
+        if st.get("day_blocked") and not old.endswith(today_iso):
+            self.log("Novo dia: metas zeradas, a equipe pode operar de novo", kind="risk")
+        st["day_start_equity"] = equity
+        st["day_blocked"] = False
+        st["day_stop"] = None
+        st["day_stop_pnl"] = None
 
     async def _stop_day(self, st: dict, kind: str, day_pnl: float, currency: str) -> None:
         """Bateu a meta ou o limite do dia: encerra as posições (se configurado) e a equipe para."""
@@ -237,23 +261,33 @@ class RiskAgent(Agent):
             return [(t.symbol, t.direction) for t in s.scalars(select(Trade).where(Trade.status == "open", Trade.mode == mode))]
 
     # ---------------------------------------------------------- avaliação
-    async def evaluate(self, symbol: str, direction: str, entry: float, stop: float, risk_mult: float = 1.0) -> Verdict:
+    def entry_blocked(self, symbol: str, direction: str, st: dict | None = None) -> str | None:
+        """Limites que valem para qualquer entrada nova: a mercado e também a ordem stop armada que dispara depois
+        (outras entradas podem ter acontecido desde que ela foi armada). None = pode entrar."""
         cfg = get_config()
-        st = self.state_kv()
+        st = st if st is not None else self.state_kv()
         if st.get("kill_switch"):
-            return Verdict(False, f"trava geral ativa ({st.get('kill_reason', '')})")
+            return f"trava geral ativa ({st.get('kill_reason', '')})"
         if st.get("day_blocked"):
-            return Verdict(False, "meta do dia batida: equipe parada até amanhã" if st.get("day_stop") == "target" else "limite de perda do dia atingido")
+            return "meta do dia batida: equipe parada até amanhã" if st.get("day_stop") == "target" else "limite de perda do dia atingido"
         open_pos = self._open_positions(cfg.mode)
         if len(open_pos) >= cfg.max_open_positions:
-            return Verdict(False, f"já há {len(open_pos)} posições abertas (limite {cfg.max_open_positions})")
+            return f"já há {len(open_pos)} posições abertas (limite {cfg.max_open_positions})"
         if sum(1 for sym, _ in open_pos if sym == symbol) >= cfg.max_positions_per_symbol:
-            return Verdict(False, f"já há posição em {symbol}")
+            return f"já há posição em {symbol}"
         d = 1 if direction == "buy" else -1
         exp = exposure([(sym, 1 if dd == "buy" else -1) for sym, dd in open_pos] + [(symbol, d)])
         worst = max(exp.items(), key=lambda kv: abs(kv[1]), default=("", 0))
         if abs(worst[1]) > cfg.max_currency_exposure:
-            return Verdict(False, f"exposição demais em {worst[0]} ({worst[1]:+d})")
+            return f"exposição demais em {worst[0]} ({worst[1]:+d})"
+        return None
+
+    async def evaluate(self, symbol: str, direction: str, entry: float, stop: float, risk_mult: float = 1.0) -> Verdict:
+        cfg = get_config()
+        st = self.state_kv()
+        blocked = self.entry_blocked(symbol, direction, st)
+        if blocked:
+            return Verdict(False, blocked)
         try:
             spec = await self.office.market.spec(symbol)
             tick = await self.office.market.tick(symbol)

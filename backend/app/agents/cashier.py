@@ -84,6 +84,9 @@ class CashierAgent(Agent):
         self._last_trail_log: dict[int, float] = {}
         # uma mudança por vez em cada posição (o Caio a cada 5 s e a revisão do Gustavo)
         self._locks: dict[int, asyncio.Lock] = {}
+        # ordens a caminho da corretora (enviada, ainda sem registro aqui) e posições sem registro já vistas uma vez
+        self._opening = 0
+        self._orphans_seen: set[str] = set()
 
     def trade_lock(self, trade_id: int) -> asyncio.Lock:
         lock = self._locks.get(trade_id)
@@ -111,6 +114,8 @@ class CashierAgent(Agent):
         if self._pending:
             await self.process_pending()
         await self.monitor()
+        if self.due("reconcile", 30):
+            await self.reconcile_live()
         if self.due("equity", 60):
             await self.snapshot_equity()
         if self.is_running() and self.due("exits_review", 86400):
@@ -167,7 +172,7 @@ class CashierAgent(Agent):
             hit = (info["direction"] == "buy" and tick["ask"] >= info["trigger"]) or (info["direction"] == "sell" and tick["bid"] <= info["trigger"])
             if hit:
                 self._pending.pop(sid, None)
-                await self._open(info)
+                await self.office.fire_stop_order(info)
 
     async def _open(self, info: dict) -> int | None:
         cfg = get_config()
@@ -195,6 +200,15 @@ class CashierAgent(Agent):
         sl_est = round(est - d * dist_sl, digits)
         tp_est = round(est + d * dist_tp, digits) if dist_tp else None
         self.work(f"Enviando {'compra' if d > 0 else 'venda'} de {info['volume']:g} em {symbol}", "vault", "💸")
+        self._opening += 1
+        try:
+            return await self._send_and_record(info, mode, broker, spec, d, est, dist_sl, dist_tp, sl_est, tp_est)
+        finally:
+            self._opening -= 1
+
+    async def _send_and_record(self, info: dict, mode: str, broker, spec: dict, d: int, est: float, dist_sl: float, dist_tp: float | None, sl_est: float, tp_est: float | None) -> int | None:
+        symbol, side = info["symbol"], info["direction"]
+        digits = int(spec.get("digits", 5))
         res = await broker.open(symbol, side, info["volume"], sl_est, tp_est, comment=f"MB {info['strategy']}"[:31])
         if not res.ok:
             self._set_signal(info["id"], "falhou", res.message)
@@ -278,6 +292,68 @@ class CashierAgent(Agent):
                         await self._manage(fresh)
             except Exception as exc:
                 self.log(f"Falha ao acompanhar a operação #{tr.id} ({tr.symbol}): {exc}", kind="order", level="warning")
+
+    async def reconcile_live(self) -> None:
+        """Posição da equipe na corretora (número mágico do Meta-Bot) sem registro aqui: a ordem foi executada, mas
+        a resposta se perdeu (tempo esgotado, queda do sistema entre enviar e gravar). Sem registro ela ficaria
+        sem trailing, sem saída por tempo, fora das metas do dia e dos limites da Rita. O Caio passa a acompanhá-la.
+
+        Só adota na segunda conferência seguida (30 s depois) e sem ordem a caminho: a operação pode estar
+        sendo gravada agora."""
+        if get_config().mode != "live" or self._opening:
+            self._orphans_seen = set()
+            return
+        try:
+            positions = await self.office.live.open_positions()
+        except Exception:
+            return
+        with session_scope() as s:
+            known = {str(t) for t in s.scalars(select(Trade.ticket).where(Trade.mode == "live"))}
+        unknown = {str(p.get("ticket")): p for p in positions if p.get("ticket") is not None and str(p.get("ticket")) not in known}
+        seen, self._orphans_seen = self._orphans_seen, set(unknown)
+        if self._opening:
+            return
+        for ticket, pos in unknown.items():
+            if ticket in seen:
+                await self._adopt(ticket, pos)
+                self._orphans_seen.discard(ticket)
+
+    async def _adopt(self, ticket: str, pos: dict) -> int | None:
+        symbol = str(pos.get("symbol") or "")
+        side = "buy" if int(pos.get("type") or 0) == 0 else "sell"
+        volume = float(pos.get("volume") or 0)
+        entry = float(pos.get("price_open") or 0)
+        sl = float(pos.get("sl") or 0) or None
+        tp = float(pos.get("tp") or 0) or None
+        if not symbol or volume <= 0 or entry <= 0:
+            return None
+        risk_money = 0.0
+        if sl:
+            try:
+                risk_money = volume * abs(entry - sl) * value_per_price_unit(await self.office.market.spec(symbol))
+            except Exception:
+                risk_money = 0.0
+        opened = int(pos.get("time") or 0)
+        entry_time = datetime.fromtimestamp(opened - int(self.office.market.offset_hours * 3600), tz=timezone.utc) if opened else datetime.now(timezone.utc)
+        with session_scope() as s:
+            tr = Trade(
+                mode="live", terminal_id=(self.office.terminals.active() or {}).get("id"), symbol=symbol, direction=side,
+                volume=volume, entry_price=entry, entry_time=entry_time, sl=sl, tp=tp, initial_sl=sl, strategy="", timeframe="",
+                ticket=ticket, status="open", commission=0.0, risk_money=risk_money, context={"adopted": True}, mgmt={},
+            )
+            s.add(tr)
+            s.flush()
+            trade_id = tr.id
+            data = trade_dict(tr)
+        bus.publish({"type": "trade", "event": "opened", "trade": data})
+        sem_stop = "" if sl else " Ela está SEM stop na corretora: confira agora."
+        self.log(
+            f"Achei na corretora uma posição da equipe sem registro aqui ({'compra' if side == 'buy' else 'venda'} de {volume:g} {symbol}, "
+            f"bilhete {ticket}). Provavelmente a resposta da ordem se perdeu; passei a acompanhá-la.{sem_stop}",
+            kind="order", level="error" if not sl else "warning",
+        )
+        self.tell("risk", f"⚠️ Posição de {symbol} sem registro na corretora (bilhete {ticket}): agora conta nos limites.", kind="alerta")
+        return trade_id
 
     async def _close_reference(self, tr: Trade, tick: dict, price: float) -> tuple[float | None, float]:
         """Preço de referência do zero a zero e do stop móvel, igual ao backtest: o fechamento do último candle
@@ -372,8 +448,7 @@ class CashierAgent(Agent):
         # saídas por regra de tempo
         now = datetime.now(timezone.utc)
         max_bars = cfg.max_bars_in_trade or int((tr.context or {}).get("max_bars") or 0) or DEFAULT_MAX_BARS.get(tr.timeframe, 60)
-        tf_sec = TIMEFRAME_SECONDS.get(tr.timeframe, 3600)
-        if tr.timeframe and (now - tr.entry_time).total_seconds() >= max_bars * tf_sec:
+        if tr.timeframe and await self._time_is_up(tr, max_bars, now):
             await self._close(tr, "tempo")
             return
         if cfg.close_before_weekend and spec.get("session", "fx") != "crypto" and not self._is_b3(tr.symbol):
@@ -385,6 +460,26 @@ class CashierAgent(Agent):
             hh, mm = (int(x) for x in cfg.b3_close_time.split(":"))
             if (local.hour, local.minute) >= (hh, mm):
                 await self._close(tr, "fim do pregão")
+
+    async def _time_is_up(self, tr: Trade, max_bars: int, now: datetime) -> bool:
+        """Saída por tempo contada em candles, como no backtest (que sai depois de ``max_bars`` candles, contando
+        o da entrada). Contar no relógio encurtava a operação em fins de semana e feriados: no gráfico diário,
+        10 candles viravam 10 dias corridos (uns 7 pregões)."""
+        tf_sec = TIMEFRAME_SECONDS.get(tr.timeframe, 3600)
+        entry = tr.entry_time if tr.entry_time.tzinfo else tr.entry_time.replace(tzinfo=timezone.utc)
+        elapsed = (now - entry).total_seconds()
+        if elapsed < (max_bars - 1) * tf_sec:
+            return False  # nem com o mercado aberto direto daria para ter fechado tantos candles
+        try:
+            bars = await self.office.market.rates(tr.symbol, tr.timeframe, max(100, max_bars + 5), closed_only=True, max_age=60)
+        except Exception:
+            bars = None
+        if bars is None or bars.n == 0:
+            # sem candles (dados fora do ar): não segura para sempre; passou muito do prazo, sai
+            return elapsed >= 2 * max_bars * tf_sec
+        entry_ts = int(entry.timestamp())
+        held = int((bars.time + tf_sec > entry_ts).sum())  # candles fechados desde o da entrada (inclusive)
+        return held >= max_bars
 
     @staticmethod
     def _is_b3(symbol: str) -> bool:

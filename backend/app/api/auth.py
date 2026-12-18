@@ -50,6 +50,10 @@ def _client_ip(request: Request) -> str:
 
 def _check_rate(key: str) -> None:
     now = time.time()
+    if len(_failures) > 5000:
+        # muitos e-mails/IPs diferentes: solta da memória quem não errou na janela (senão o contador só cresce)
+        for k in [k for k, v in _failures.items() if not v or now - v[-1] >= WINDOW]:
+            _failures.pop(k, None)
     _failures[key] = [t for t in _failures[key] if now - t < WINDOW]
     if len(_failures[key]) >= (MAX_EMAIL_FAILURES if key.startswith("email:") else MAX_FAILURES):
         raise HTTPException(status_code=429, detail="Muitas tentativas. Aguarde alguns minutos.")
@@ -271,8 +275,13 @@ def forward_auth(request: Request, db: Session = Depends(get_db)) -> Response:
 
 
 def confirm_password(user: User, password: str | None) -> None:
-    """Ações sensíveis (dinheiro real, chaves) pedem a senha de novo."""
+    """Ações sensíveis (dinheiro real, chaves) pedem a senha de novo.
+
+    Com limite de tentativas: quem pegasse uma sessão aberta não consegue chutar a senha para ligar a conta real."""
+    key = f"confirm:{user.id}"
+    _check_rate(key)
     if not password or not verify_password(password, user.password_hash):
+        _fail(key)
         raise HTTPException(status_code=403, detail="Confirme com a sua senha.")
 
 

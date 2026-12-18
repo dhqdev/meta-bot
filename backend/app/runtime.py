@@ -223,7 +223,9 @@ class RuntimeConfig(BaseModel):
 
 
 _KEY = "runtime_config"
-_lock = threading.Lock()
+# RLock: update_config lê (get_config) e grava dentro da mesma trava. Sem isso, a tela salvando e a pausa da
+# daily desligando o escritório ao mesmo tempo podiam gravar uma cópia velha por cima da outra.
+_lock = threading.RLock()
 _cache: RuntimeConfig | None = None
 
 
@@ -315,10 +317,10 @@ def update_config(patch: dict) -> RuntimeConfig:
     global _cache
     from app.kv import kv_set
 
-    current = get_config().model_dump()
-    current.update({k: v for k, v in patch.items() if k in RuntimeConfig.model_fields})
-    new = RuntimeConfig.model_validate(current)
     with _lock:
+        current = get_config().model_dump()
+        current.update({k: v for k, v in patch.items() if k in RuntimeConfig.model_fields and k != "config_version"})
+        new = RuntimeConfig.model_validate(current)
         kv_set(_KEY, new.model_dump(mode="json"))
         _cache = new
     return new
