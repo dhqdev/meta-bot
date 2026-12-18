@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -62,17 +63,20 @@ async def office_ws(websocket: WebSocket) -> None:
         snapshot["activity"] = list(reversed(recent))
         snapshot["messages"] = list(reversed(messages))
         await websocket.send_json(snapshot)
+        checked = time.monotonic()
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=25)
             except asyncio.TimeoutError:
-                # sessão encerrada (sair, troca de senha em outro aparelho, expirou): para de transmitir
+                event = None
+            if time.monotonic() - checked >= 25:
+                # sessão encerrada (sair, troca de senha em outro aparelho, expirou): para de transmitir.
+                # Confere também com o escritório movimentado (antes, só quando ficava 25 s sem evento).
+                checked = time.monotonic()
                 if not _session_alive(websocket):
                     await websocket.close(code=4401)
                     return
-                await websocket.send_json({"type": "ping"})
-                continue
-            await websocket.send_json(event)
+            await websocket.send_json(event if event is not None else {"type": "ping"})
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:

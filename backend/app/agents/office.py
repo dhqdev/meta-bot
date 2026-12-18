@@ -417,6 +417,19 @@ class Office:
         risk.idle("Vigiando o risco")
         return trade_id
 
+    async def fire_stop_order(self, info: dict) -> int | None:
+        """Ordem stop armada tocou o gatilho. A Rita aprovou quando ela foi armada, mas desde então outras
+        entradas podem ter acontecido ou a trava pode ter sido acionada: confere os limites de novo, na mesma
+        fila dos sinais, antes de o Caio executar."""
+        async with self._pipeline_lock:
+            reason = self.agents["risk"].entry_blocked(info["symbol"], info["direction"])
+            if reason:
+                cashier = self.agents["cashier"]
+                cashier._set_signal(info["id"], "cancelado", f"risco: {reason}")
+                cashier.log(f"Ordem stop em {info['symbol']} tocou o gatilho, mas não entrou: {reason}", kind="order")
+                return None
+            return await self.agents["cashier"]._open(info)
+
     @staticmethod
     def _reject(signal_id: int, who: str, reason: str) -> None:
         with session_scope() as s:

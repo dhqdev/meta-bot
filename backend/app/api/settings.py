@@ -276,15 +276,27 @@ class TestBody(BaseModel):
 async def test_terminal(body: TestBody, user: User = Depends(current_user), office=Depends(get_office)) -> dict:
     if body.terminal_id and is_ctrader(body.bridge_url):
         return await _test_ctrader(body.terminal_id, office)
+    url = _validate_url(body.bridge_url)
     token = body.token
-    if not token and body.terminal_id:
-        with session_scope() as s:
-            row = s.get(Terminal, body.terminal_id)
-            token = box().decrypt(row.token_enc) if row else None
-    token = token or get_settings().mt5_bridge_token
+    if not token:
+        # O token guardado (o que manda na conta da corretora) só vai para o endereço em que foi cadastrado:
+        # testar com outro endereço mandaria o token para quem estivesse do outro lado.
+        settings = get_settings()
+        stored_url = None
+        if body.terminal_id:
+            with session_scope() as s:
+                row = s.get(Terminal, body.terminal_id)
+                if row is not None:
+                    stored_url = row.bridge_url.rstrip("/")
+                    token = box().decrypt(row.token_enc) or settings.mt5_bridge_token
+        elif settings.mt5_bridge_token and settings.mt5_bridge_url:
+            stored_url = settings.mt5_bridge_url.strip().rstrip("/")
+            token = settings.mt5_bridge_token
+        if token and stored_url != url:
+            raise HTTPException(status_code=400, detail="Endereço diferente do cadastrado: salve o terminal com o endereço novo ou informe o token para testar.")
     if not token:
         raise HTTPException(status_code=400, detail="Informe o token do bridge.")
-    client = MT5Client(_validate_url(body.bridge_url), token, timeout=15)
+    client = MT5Client(url, token, timeout=15)
     try:
         health = await client.health()
     except (MT5Error, MT5Unavailable) as exc:

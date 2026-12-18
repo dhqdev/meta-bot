@@ -46,9 +46,11 @@ def clean_db():
         for table in reversed(Base.metadata.sorted_tables):
             conn.execute(table.delete())
     reset_cache()
+    from app.api.auth import _failures
     from app.api.system import forget_diagnostico
 
     forget_diagnostico()
+    _failures.clear()  # tentativas erradas de um teste não travam o próximo
     # as contas dos testes antigos são em dólar; a conta em reais tem testes próprios (test_currency.py)
     # os testes antigos são do forex (pares, M5 a H4); a carteira diária tem testes próprios (test_carteira.py)
     update_config({"paper_currency": "USD", **market_defaults("forex")})
