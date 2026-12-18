@@ -34,10 +34,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          # 3.9 = Python que roda dentro do Wine no container do MT5 (bridge); 3.12 = backend
-          python-version: |
-            3.9
-            3.12
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements*.txt
       - name: Instalar dependências
@@ -46,8 +43,10 @@ jobs:
       - name: Testes (estratégias, backtest, bridge MT5, API, agentes, IA)
         working-directory: backend
         run: python -m pytest -q
+      # 3.9 = Python que roda dentro do Wine no container do MT5. O ubuntu-latest (26.04) não tem mais o 3.9
+      # no setup-python: a conferência roda na imagem oficial do Python 3.9.
       - name: Bridge do MT5 compila no Python 3.9 (o mesmo do Wine)
-        run: python3.9 -m py_compile mt5/Metatrader/bridge/metabot_bridge.py
+        run: docker run --rm -v "$PWD/mt5:/mt5:ro" python:3.9-slim python -c "compile(open('/mt5/Metatrader/bridge/metabot_bridge.py').read(), 'metabot_bridge.py', 'exec'); print('ok')"
 
   frontend:
     name: Frontend (build + ponta a ponta)
